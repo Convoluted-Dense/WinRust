@@ -2,11 +2,9 @@
 //! the same for the primary monitor's windows only; `toggle_shortcut` is what the Show desktop shortcut runs, one or the
 //! other by the user's choice. Used by reshell and topbar (keyboard hook) and rs-shell (when it is the shell).
 use std::{path::{Path, PathBuf}, sync::Mutex, thread, time::{Duration, Instant}};
-use crate::window_list;
-use windows_sys::{
-    core::BOOL,
-    Win32::{Foundation::{HWND, LPARAM}, Graphics::{Dwm::DwmGetWindowAttribute, Gdi::{GetMonitorInfoW, MONITORINFO, MONITOR_DEFAULTTONULL, MonitorFromWindow}}, UI::WindowsAndMessaging::*},
-};
+
+mod live;
+use live::Live;
 
 /// Each toggle remembers only its own windows. A press takes the list out while it works.
 static HIDDEN: Mutex<Toggle> = Mutex::new(Toggle::EMPTY);
@@ -53,21 +51,20 @@ pub fn toggle_report() -> (usize, usize) {
     press(&HIDDEN, |st| all_press(st, &mut Live), toggle)
 }
 
-fn all_press(st: &mut Shown, d: &mut impl Desk) -> (usize, usize) {
+fn try_restore_all(st: &mut Shown, d: &mut impl Desk, allow_empty: bool) -> Option<(usize, usize)> {
     let open = d.open();
     let untouched = !st.hidden.is_empty() && st.hidden.iter().all(|&h| !d.exists(h) || d.iconic(h)) && open.iter().all(|h| st.stayed.contains(h));
-    if untouched || open.is_empty() {
-        for &h in st.hidden.iter().rev() {
-            if d.exists(h) {
-                d.restore(h);
-            }
-        }
-        settle(d, &st.hidden, false);
-        let n = st.hidden.len();
-        *st = Shown::default();
-        return (0, n);
-    }
-    let tried = minimize(d, open, false);
+    if !(untouched || (allow_empty && open.is_empty())) { return None; }
+    for &h in st.hidden.iter().rev() { if d.exists(h) { d.restore(h); } }
+    settle(d, &st.hidden, false);
+    let n = st.hidden.len();
+    *st = Shown::default();
+    Some((0, n))
+}
+
+fn all_press(st: &mut Shown, d: &mut impl Desk) -> (usize, usize) {
+    if let Some(r) = try_restore_all(st, d, true) { return r; }
+    let tried = minimize(d, d.open(), false);
     st.stayed = d.open();
     st.hidden = tried.into_iter().filter(|h| !st.stayed.contains(h)).collect();
     (st.hidden.len(), 0)
@@ -148,21 +145,21 @@ pub fn toggle_primary_report() -> (usize, usize) {
 /// The rule of `toggle`, on the primary monitor: the list comes back when every window open there now is one that
 /// stayed open through the last press; a new window, one moved over from another monitor or one brought back by hand
 /// means "minimize".
+fn try_restore_primary(st: &mut Shown, d: &mut impl Desk, open: &[isize]) -> Option<(usize, usize)> {
+    if st.hidden.is_empty() || !open.iter().all(|h| st.stayed.contains(h)) { return None; }
+    // back in the order they lay in: the lowest first, so the one that was in front ends in front
+    let mut back = vec![];
+    for &h in st.hidden.iter().rev() {
+        if d.place(h) == Place::Iconic { d.restore(h); back.push(h); }
+    }
+    settle(d, &back, false);
+    *st = Shown::default();
+    Some((0, back.len()))
+}
+
 fn primary_press(st: &mut Shown, d: &mut impl Desk) -> (usize, usize) {
     let open = open_on_primary(d);
-    if !st.hidden.is_empty() && open.iter().all(|h| st.stayed.contains(h)) {
-        // back in the order they lay in: the lowest first, so the one that was in front ends in front
-        let mut back = vec![];
-        for &h in st.hidden.iter().rev() {
-            if d.place(h) == Place::Iconic {
-                d.restore(h);
-                back.push(h);
-            }
-        }
-        settle(d, &back, false);
-        *st = Shown::default();
-        return (0, back.len());
-    }
+    if let Some(r) = try_restore_primary(st, d, &open) { return r; }
     let tried = minimize(d, open, true);
     let stayed = open_on_primary(d);
     st.hidden = tried.into_iter().filter(|&h| d.place(h) == Place::Iconic).collect();
@@ -172,57 +169,6 @@ fn primary_press(st: &mut Shown, d: &mut impl Desk) -> (usize, usize) {
 
 fn open_on_primary(d: &impl Desk) -> Vec<isize> {
     d.open().into_iter().filter(|&h| d.place(h) == Place::Open).collect()
-}
-
-/// The real windows.
-struct Live;
-
-impl Desk for Live {
-    fn open(&self) -> Vec<isize> {
-        open_windows()
-    }
-
-    fn place(&self, h: isize) -> Place {
-        let h = h as HWND;
-        if unsafe { IsWindow(h) } == 0 || !eligible(h) || !on_primary(h) {
-            Place::Other
-        } else if unsafe { IsIconic(h) } != 0 {
-            Place::Iconic
-        } else {
-            Place::Open
-        }
-    }
-
-    fn exists(&self, h: isize) -> bool {
-        unsafe { IsWindow(h as HWND) != 0 }
-    }
-
-    fn iconic(&self, h: isize) -> bool {
-        unsafe { IsIconic(h as HWND) != 0 }
-    }
-
-    fn hung(&self, h: isize) -> bool {
-        unsafe { IsHungAppWindow(h as HWND) != 0 }
-    }
-
-    fn minimize(&mut self, h: isize) {
-        unsafe { ShowWindowAsync(h as HWND, SW_MINIMIZE) };
-    }
-
-    fn restore(&mut self, h: isize) {
-        unsafe { ShowWindowAsync(h as HWND, SW_RESTORE) };
-    }
-}
-
-/// On the primary monitor now. For a minimized window MonitorFromWindow uses its rectangle from before the minimize,
-/// which is where SW_RESTORE puts it back. No monitor or no answer: not primary.
-fn on_primary(h: HWND) -> bool {
-    unsafe {
-        let m = MonitorFromWindow(h, MONITOR_DEFAULTTONULL);
-        let mut mi: MONITORINFO = std::mem::zeroed();
-        mi.cbSize = size_of::<MONITORINFO>() as u32;
-        !m.is_null() && GetMonitorInfoW(m, &mut mi) != 0 && mi.dwFlags & MONITORINFOF_PRIMARY != 0
-    }
 }
 
 /// `%APPDATA%\winrust-desktop-primary.txt`: when it exists, the Show desktop shortcut (Win+D or its remap) shows the
@@ -261,41 +207,26 @@ pub fn toggle_shortcut() {
     shortcut_action(primary_only())();
 }
 
-/// Open app windows on every monitor, front first.
-fn open_windows() -> Vec<isize> {
-    let mut v: Vec<isize> = vec![];
-    unsafe { EnumWindows(Some(collect), &mut v as *mut _ as LPARAM) };
-    v
+fn restore_only(state: &Mutex<Toggle>, f: impl FnOnce(&mut Shown) -> usize) -> bool {
+    let mut st = state.lock().unwrap();
+    let Some(mut shown) = st.last.take() else { return false };
+    drop(st);
+    let n = f(&mut shown);
+    state.lock().unwrap().last = Some(shown);
+    n > 0
 }
 
-unsafe extern "system" fn collect(h: HWND, lp: LPARAM) -> BOOL {
-    unsafe {
-        if IsIconic(h) == 0 && eligible(h) {
-            (*(lp as *mut Vec<isize>)).push(h as isize);
-        }
-        1
-    }
-}
-
-/// An app window the toggles may minimize (minimized or not): what the bar lists, never the desktop.
-fn eligible(h: HWND) -> bool {
-    unsafe {
-        let mut cloaked = 0u32; // DWMWA_CLOAKED: UWP ghosts that are "visible" but not on screen
-        DwmGetWindowAttribute(h, 14, &mut cloaked as *mut _ as _, 4);
-        let ex = GetWindowLongW(h, GWL_EXSTYLE) as u32;
-        IsWindowVisible(h) != 0 && window_list::app_style(ex) && cloaked == 0 && window_list::owner_allows(!GetWindow(h, GW_OWNER).is_null(), ex) && window_list::listed(GetWindowTextLengthW(h) > 0, ex, GetWindowLongW(h, GWL_STYLE) as u32) && !is_desktop(h)
-    }
-}
-
-/// The desktop itself (Explorer's, or the rust-explorer one, which also registers as "Progman") must never be minimized.
-fn is_desktop(h: HWND) -> bool {
-    let mut cls = [0u16; 32];
-    let n = unsafe { GetClassNameW(h, cls.as_mut_ptr(), cls.len() as i32) } as usize;
-    is_desktop_class(&String::from_utf16_lossy(&cls[..n]))
-}
-
-fn is_desktop_class(c: &str) -> bool {
-    matches!(c, "Progman" | "WorkerW")
+/// Restores windows minimized by Show desktop if still untouched; otherwise runs `fallback` on a worker thread.
+pub fn restore_shortcut_or(fallback: impl FnOnce() + Send + 'static) {
+    let primary = primary_only();
+    thread::spawn(move || {
+        let restored = if primary {
+            restore_only(&PRIMARY, |st| try_restore_primary(st, &mut Live, &open_on_primary(&Live)).map_or(0, |(_, n)| n))
+        } else {
+            restore_only(&HIDDEN, |st| try_restore_all(st, &mut Live, false).map_or(0, |(_, n)| n))
+        };
+        if !restored { fallback(); }
+    });
 }
 
 #[cfg(test)]
@@ -304,8 +235,8 @@ mod tests {
 
     #[test]
     fn desktop_classes() {
-        assert!(super::is_desktop_class("Progman"));
-        assert!(!super::is_desktop_class("Notepad"));
+        assert!(super::live::is_desktop_class("Progman"));
+        assert!(!super::live::is_desktop_class("Notepad"));
     }
 
     #[test]
@@ -745,5 +676,19 @@ mod tests {
         }
         assert_eq!(primary_press(&mut st, &mut d), (2, 0)); // what is on screen now decides: minimize
         assert_eq!(d.take_log(), [('m', 1), ('m', 2)]);
+    }
+
+    #[test]
+    fn restore_only_restores_untouched_desktop_and_leaves_open_windows_alone() {
+        let mut st = Shown::default();
+        let mut d = Fake::new(vec![w(1, true), w(2, true)]);
+        assert_eq!(super::try_restore_all(&mut st, &mut d, false), None); // nothing hidden yet: never minimizes
+        assert!(d.log.is_empty());
+        assert_eq!(all_press(&mut st, &mut d), (2, 0));
+        d.take_log();
+        assert_eq!(super::try_restore_all(&mut st, &mut d, false), Some((0, 2)));
+        assert_eq!(d.take_log(), [('r', 2), ('r', 1)]);
+        assert_eq!(super::try_restore_all(&mut st, &mut d, false), None); // already restored
+        assert!(d.log.is_empty());
     }
 }

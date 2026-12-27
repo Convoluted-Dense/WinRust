@@ -212,7 +212,14 @@ unsafe fn act(a: Act) {
         }
         Act::TaskView => {
             if !SWITCHING.load(Relaxed) || !SWIPING.get() {
-                PostMessageW(bar, WIN_TAB, 0, 0);
+                if SWITCHING.load(Relaxed) {
+                    PostMessageW(bar, WIN_TAB, 0, 0);
+                } else {
+                    let bar = bar as isize;
+                    i18n::desktop::restore_shortcut_or(move || unsafe {
+                        PostMessageW(bar as HWND, WIN_TAB, 0, 0);
+                    });
+                }
             }
         }
         // the same messages the keyboard hook posts for Alt+Tab, its arrows and the Alt release
